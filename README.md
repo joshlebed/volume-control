@@ -135,8 +135,8 @@ ESC| X |TAB| =         Function:
 NUM| / | * |<-         TAB = Spotify dark mode
 ---┼---┼---┼---        =   = TV power toggle
  7 | 8 | 9 | -         <-  = Disco light WHITE
----┼---┼---┼---        7   = Kitchen speakers ON
- 4 | 5 | 6 | +         8   = Kitchen speakers OFF
+---┼---┼---┼---        7   = Kitchen speakers OFF
+ 4 | 5 | 6 | +         8   = Kitchen speakers ON
 ---┼---┼---┼---        9   = Active listening (MIDI reactive)
  1 | 2 | 3 |           -   = Disco light YELLOW
 ---┴---┼---┤RET        4   = TV mode
