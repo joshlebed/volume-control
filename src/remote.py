@@ -1,24 +1,25 @@
-import os
 import asyncio
+import os
 import traceback
 from enum import Enum, StrEnum
 
 import lirc
 import requests
-from qlcplus import QLCPlusError
 from qlcplus import set_mode as qlc_set_mode
 
 from logger import CompoundException, logger
 
 HA_BASE_URL = os.environ.get("HA_BASE_URL", "http://localhost:8123")
 HA_TOKEN = os.environ.get("HA_TOKEN", "")  # long-lived access token; set in .env (see .env.example)
+HA_DISCO_ENTITY = os.environ.get("HA_DISCO_ENTITY", "switch.disco_ball")
+HA_PAUSE_ENTITY = os.environ.get("HA_PAUSE_ENTITY", "media_player.living_room")
 HA_TIMEOUT_SECONDS = 2
+QLC_TIMEOUT_SECONDS = 1.5
 
 
 class RemoteID(StrEnum):
     ONKYO = "onkyo"
     ROKU = "roku"
-    DISCO_LIGHT = "ADJ-REMOTE"
 
 
 class OnkyoButton(StrEnum):
@@ -72,41 +73,8 @@ class RokuButton(StrEnum):
     MUTE = "MUTE"
 
 
-class DiscoLightButton(StrEnum):
-    STAND_BY = "STAND_BY"
-    FULL_ON = "FULL_ON"
-    FADE_GOBO = "FADE_GOBO"
-    STROBE = "STROBE"
-    COLOR = "COLOR"
-    DIMMER_UP = "DIMMER_UP"
-    DIMMER_DOWN = "DIMMER_DOWN"
-    BUTTON_1 = "1"
-    BUTTON_2 = "2"
-    BUTTON_3 = "3"
-    BUTTON_4 = "4"
-    BUTTON_5 = "5"
-    BUTTON_6 = "6"
-    BUTTON_7 = "7"
-    BUTTON_8 = "8"
-    BUTTON_9 = "9"
-    SHOW_0 = "SHOW_0"
-    SOUND_ON = "SOUND_ON"
-    SOUND_OFF = "SOUND_OFF"
-
-
 class HoldTime(Enum):
     KITCHEN_SPEAKERS = 3.5
-
-
-class DiscoLightColor(Enum):
-    WHITE = "WHITE"
-    RED = "RED"
-    YELLOW = "YELLOW"
-
-
-class ReceiverInputSource(Enum):
-    TV = "TV"
-    DJ = "DJ"
 
 
 # singleton pattern
@@ -114,26 +82,40 @@ class Remote:
     def __init__(self, client: lirc.Client):
         self.client = client
         self.direct_mode = True
+        self._spotlight_wanted: str | None = None
+        self._spotlight_worker: asyncio.Task | None = None
 
-    def send_spotlight_mode(self, mode: str) -> bool:
+    def send_spotlight_mode(self, mode: str) -> None:
         """
-        Set the spotlight to a specific mode via QLC+ WebSocket.
+        Ask for a spotlight mode and return at once; must be called on the loop.
 
-        Idempotent: calling with same mode twice is safe.
-        Exclusive: activating one mode deactivates all others.
+        The QLC+ call blocks for up to QLC_TIMEOUT_SECONDS when the lighting
+        host is down, so it never runs on the event loop: one worker task
+        applies requests in a thread, one at a time. Latest wins: a request
+        made while another is in flight replaces any request still waiting.
         """
+        self._spotlight_wanted = mode
+        if self._spotlight_worker is None or self._spotlight_worker.done():
+            self._spotlight_worker = asyncio.create_task(self._apply_spotlight_modes())
+
+    async def _apply_spotlight_modes(self):
+        while self._spotlight_wanted is not None:
+            mode, self._spotlight_wanted = self._spotlight_wanted, None
+            await asyncio.to_thread(self._set_spotlight_mode, mode)
+
+    @staticmethod
+    def _set_spotlight_mode(mode: str) -> None:
+        """Blocking QLC+ call (worker thread). Logs every failure, raises none:
+        a dead lighting server must never reach the keypad loop."""
         try:
-            result = qlc_set_mode(mode)
-        except QLCPlusError as e:
-            # QLC+ host unreachable (daemon or its host down). Log and carry on —
-            # a dead lighting server must never crash the keypad event loop.
-            logger.error(f"QLC+ unreachable, spotlight '{mode}' ignored: {e}")
-            return False
-        if result:
+            known = qlc_set_mode(mode, timeout=QLC_TIMEOUT_SECONDS)
+        except Exception as error:
+            logger.error(f"QLC+ call failed, spotlight '{mode}' ignored: {error}")
+            return
+        if known:
             logger.info(f"spotlight: {mode}")
         else:
             logger.error(f"Unknown spotlight mode: {mode}")
-        return result
 
     # UTILS
     def send_to_remote(self, remote_id, msg):
@@ -156,9 +138,6 @@ class Remote:
     async def send_to_roku_then_sleep(self, msg, times=1):
         await self.send_to_remote_then_sleep(RemoteID.ROKU, msg, times)
 
-    async def send_to_disco_light_then_sleep(self, msg, times=1):
-        await self.send_to_remote_then_sleep(RemoteID.DISCO_LIGHT, msg, times)
-
     async def press_and_hold_to_onkyo(self, msg, seconds=0):
         try:
             self.client.send_start(RemoteID.ONKYO, msg)
@@ -170,6 +149,9 @@ class Remote:
             logger.info("press_and_hold_to_onkyo was cancelled")
 
     # VOLUME CONTROLS
+    # These run inside the key handler and let lirc failures (TimeoutError,
+    # lirc.exceptions.LircError) propagate: the coordinator resets its hold
+    # state and the device supervisor replaces the lirc client.
     def start_holding_volume_down(self):
         logger.info("volume down")
         self.client.send_start(RemoteID.ONKYO, OnkyoButton.KEY_VOLUMEDOWN)
@@ -280,7 +262,7 @@ class Remote:
 
     async def toggle_disco_ball_motor(self):
         logger.info("toggling disco ball motor")
-        await self.call_ha_service("switch", "toggle", os.environ.get("HA_DISCO_ENTITY", "switch.disco_ball"))
+        await self.call_ha_service("switch", "toggle", HA_DISCO_ENTITY)
 
     async def toggle_disco_light_fade(self):
         self.send_spotlight_mode("fade")
@@ -322,9 +304,7 @@ class Remote:
             logger.error(f"HA call {domain}.{service} failed: {error}")
 
     async def pause_apple_tv(self):
-        await self.call_ha_service(
-            "media_player", "media_play_pause", "media_player.living_room"
-        )
+        await self.call_ha_service("media_player", "media_play_pause", HA_PAUSE_ENTITY)
 
     async def pause(self):
         logger.info("pausing tv + apple tv")

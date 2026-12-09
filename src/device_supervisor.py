@@ -1,27 +1,20 @@
 """Per-device input supervision.
 
 Each physical keypad gets its own independent open -> read -> recover loop so
-that a disconnect (or a lircd desync) on one device never disturbs another.
+that a disconnect, or a failing key handler, on one device never disturbs
+another.
 
-Why this exists
----------------
-Historically both keypads were read as sibling tasks inside a single
-``asyncio.TaskGroup``, and every device was (re)opened all-at-once at the top
-of one shared retry loop. That coupled their fates in two ways:
+Invariant: nothing a device or a key handler does may raise out of
+``supervise_device``. The supervisors run as siblings in one
+``asyncio.TaskGroup``, which cancels every sibling the moment one raises, so an
+escaped exception takes down every keypad. Each supervisor therefore opens its
+own device (a missing one is retried, never fatal to the others) and contains
+every handler exception.
 
-* ``asyncio.TaskGroup`` cancels *every* sibling task the moment one child task
-  raises a non-``CancelledError`` exception. Unplugging one keypad makes its
-  ``async_read_loop`` raise ``OSError``/ENODEV, which instantly cancelled the
-  other keypad's task.
-* The shared retry loop constructed an ``InputDevice`` for *every* configured
-  path before any reading started. A single missing device therefore raised
-  ``FileNotFoundError`` and aborted the restart for all of them -- the survivor
-  stayed dead until the missing keypad was physically replugged.
-
-``supervise_device`` isolates one device end to end. It deliberately imports
-neither ``evdev`` nor ``lirc``: the hardware- and protocol-specific pieces are
-injected by the caller, which keeps this control flow unit-testable on any
-platform (no Linux input stack or IR daemon required).
+``supervise_device`` deliberately imports neither ``evdev`` nor ``lirc``: the
+hardware- and protocol-specific pieces are injected by the caller, which keeps
+this control flow unit-testable on any platform (no Linux input stack or IR
+daemon required).
 """
 
 import asyncio
@@ -57,16 +50,17 @@ async def supervise_device(
         present right now" and triggers a wait-and-retry rather than
         propagating -- this is the normal state while the keypad is unplugged.
     handle_event:
-        Callable invoked with each event for which ``is_key_event`` is true. May
-        raise ``TimeoutError`` when the lircd socket has desynced (handled via
-        ``on_lirc_desync``).
+        Callable invoked with each event for which ``is_key_event`` is true.
+        Whatever it raises is logged and contained here; reading continues on
+        the *same* device -- a downstream IR failure must not drop keypad input.
     is_key_event:
         Predicate deciding whether an event should be passed to ``handle_event``.
     on_lirc_desync:
-        Zero-arg callback invoked when ``handle_event`` raises ``TimeoutError``.
-        Expected to recreate the poisoned lircd connection. Reading then
-        continues on the *same* device -- a downstream IR hiccup must not drop
-        keypad input.
+        Zero-arg callback invoked after ``handle_event`` raises: the handler
+        sends IR synchronously, so a failure there (``TimeoutError`` from a
+        desynced lircd socket, or any ``lirc.exceptions.LircError``) means the
+        lircd connection is suspect. Expected to recreate it. Its own failure
+        (lircd down) is logged and contained; the next failing key retries.
     retry_seconds:
         Backoff between (re)open attempts.
     sleep:
@@ -78,11 +72,9 @@ async def supervise_device(
 
     Note
     ----
-    ``TimeoutError`` is a subclass of ``OSError``, so the inner
-    ``except TimeoutError`` (lircd desync -> recreate client, keep reading) is
-    deliberately nested *inside* and evaluated *before* the outer
-    ``except OSError`` (device disconnect -> reopen). Do not flatten these or a
-    lircd timeout will be misread as an unplug.
+    The handler's ``try`` is nested *inside* the read loop's
+    ``except OSError`` (device disconnect -> reopen). Do not flatten them: a
+    lircd ``TimeoutError`` is an ``OSError`` and would be misread as an unplug.
     """
     while running is None or running():
         try:
@@ -100,9 +92,11 @@ async def supervise_device(
                 if is_key_event(event):
                     try:
                         handle_event(event)
-                    except TimeoutError:
-                        logger.info("%s: lircd desync; recreating client", name)
-                        on_lirc_desync()
+                    except Exception:
+                        logger.exception(
+                            "%s: key handler failed; recreating lirc client", name
+                        )
+                        _recover_lirc(on_lirc_desync, name)
         except OSError as exc:
             # Device disconnected mid-read (ENODEV). Fall through to reopen; every
             # other keypad's supervisor keeps running, untouched.
@@ -113,6 +107,13 @@ async def supervise_device(
             _safe_close(device, name)
 
         await sleep(retry_seconds)
+
+
+def _recover_lirc(on_lirc_desync, name):
+    try:
+        on_lirc_desync()
+    except Exception:
+        logger.exception("%s: could not recreate lirc client, continuing", name)
 
 
 def _safe_close(device, name):

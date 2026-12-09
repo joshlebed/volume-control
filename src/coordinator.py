@@ -2,7 +2,7 @@ import asyncio
 
 from remote import Remote
 
-# keyboard input codes
+# evdev keycodes the two keypads emit (the full map, bound or not)
 MUTE_CODE = 113
 VOLUME_DOWN_CODE = 114
 VOLUME_UP_CODE = 115
@@ -37,10 +37,7 @@ ENTER_CODE = 96
 # 6 key macropad triggers
 MACROPAD_VOLUME_UP_TRIGGER = F1_CODE
 MACROPAD_VOLUME_DOWN_TRIGGER = F4_CODE
-MACROPAD_TOGGLE_DJ_TV_MODE_TRIGGER = F3_CODE
-MACROPAD_TOGGLE_KITCHEN_SPEAKERS_TRIGGER = F6_CODE
 MACROPAD_TOGGLE_SURROUND_MODE_TRIGGER = F2_CODE
-MACROPAD_TOGGLE_DISCO_LIGHT_RED_YELLOW_TRIGGER = F5_CODE
 
 # numpad triggers
 NUMPAD_VOLUME_DOWN_TRIGGER = NUM_1_CODE
@@ -58,7 +55,6 @@ NUMPAD_DISCO_LIGHT_OFF_TRIGGER = NUM_3_CODE
 NUMPAD_SPOTIFY_DARK_MODE_TRIGGER = TAB_CODE
 NUMPAD_TV_POWER_TRIGGER = EQUALS_CODE
 NUMPAD_TOGGLE_SURROUND_MODE_TRIGGER = NUM_0_CODE
-NUMPAD_CANCEL_TASK_TRIGGER = ESCAPE_CODE
 NUMPAD_PAUSE_TRIGGER = PERIOD_CODE
 NUMPAD_REACTIVE_MODE_TRIGGER = NUM_9_CODE
 
@@ -72,54 +68,43 @@ class Coordinator:
     def start_task(self, promise):
         self.current_task = asyncio.create_task(promise)
 
+    def start_hold(self, send_start):
+        """Begin a volume hold. `holding` is True only while a send_start that
+        succeeded is waiting for its key release."""
+        if self.holding:
+            return
+        send_start()
+        self.holding = True
+
+    def stop_hold(self):
+        """End a volume hold. `holding` is cleared even when the IR send fails,
+        so one failed send_stop cannot leave the volume keys dead."""
+        if not self.holding:
+            return
+        try:
+            self.remote.stop_holding_volume_button()
+        finally:
+            self.holding = False
+
     def handle_keyboard_event(self, event):
-        # logger.info("GOT EVENT:")
-        # logger.info(evdev.categorize(event))
-        # logger.info(event.value)
-        # logger.info(event.code)
-
-        # TODO: handle these async on new threads so we can keep handling keyboard input
-        # this will fix the queueing problem and allow for a kill switch
-        # TODO: came back here 8 months later to add the same comment
-        # maybe 8 months from now I'll actually fix it
-
-        # push key event
-
-        # if no task is running, then accept input
+        # key press
         if event.value == 1:
-            # if a task is running, then don't accept a new task
+            # One IR transmitter: a key pressed while a macro task is still
+            # sending is dropped (volume included) rather than interleaved.
             if self.current_task and not self.current_task.done():
-                # if cancel task button is pressed, cancel the current task
-                # if event.code == NUMPAD_CANCEL_TASK_TRIGGER:
-                #     self.current_task.cancel()
-                #     print("cancelled task")
-                #     print(self.current_task)
-                #     print(self.current_task.done())
-                #     print(self.current_task.cancelled())
-                #     print(self.current_task.exception())
-                #     print(self.current_task.result())
-                #     print(self.current_task.get_coro())
-                #     print(self.current_task.get_stack())
-                #     print(self.current_task.get_name())
-
-                # if any other key is pressed, do nothing
                 return
 
             if (
                 event.code == MACROPAD_VOLUME_DOWN_TRIGGER
                 or event.code == NUMPAD_VOLUME_DOWN_TRIGGER
             ):
-                if not self.holding:
-                    self.holding = True
-                    self.remote.start_holding_volume_down()
+                self.start_hold(self.remote.start_holding_volume_down)
 
             elif (
                 event.code == MACROPAD_VOLUME_UP_TRIGGER
                 or event.code == NUMPAD_VOLUME_UP_TRIGGER
             ):
-                if not self.holding:
-                    self.holding = True
-                    self.remote.start_holding_volume_up()
+                self.start_hold(self.remote.start_holding_volume_up)
 
             elif event.code == NUMPAD_KITCHEN_SPEAKERS_ON_TRIGGER:
                 self.start_task(self.remote.turn_kitchen_speakers_on())
@@ -169,21 +154,12 @@ class Coordinator:
             elif event.code == NUMPAD_REACTIVE_MODE_TRIGGER:
                 self.start_task(self.remote.enable_reactive_mode())
 
-        # release key event
+        # key release
         elif event.value == 0:
-            # maybe queue these? see if there are bugs with missing a key release
-            if (
-                event.code == MACROPAD_VOLUME_DOWN_TRIGGER
-                or event.code == NUMPAD_VOLUME_DOWN_TRIGGER
+            if event.code in (
+                MACROPAD_VOLUME_DOWN_TRIGGER,
+                NUMPAD_VOLUME_DOWN_TRIGGER,
+                MACROPAD_VOLUME_UP_TRIGGER,
+                NUMPAD_VOLUME_UP_TRIGGER,
             ):
-                if self.holding:
-                    self.remote.stop_holding_volume_button()
-                    self.holding = False
-
-            elif (
-                event.code == MACROPAD_VOLUME_UP_TRIGGER
-                or event.code == NUMPAD_VOLUME_UP_TRIGGER
-            ):
-                if self.holding:
-                    self.remote.stop_holding_volume_button()
-                    self.holding = False
+                self.stop_hold()

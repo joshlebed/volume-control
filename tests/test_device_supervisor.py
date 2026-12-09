@@ -266,7 +266,6 @@ def test_one_absent_device_does_not_stop_another():
 # integration test (real evdev virtual devices) -- needs writable /dev/uinput
 # --------------------------------------------------------------------------- #
 try:
-    import evdev
     from evdev import InputDevice, UInput, ecodes
 
     _HAVE_EVDEV = True

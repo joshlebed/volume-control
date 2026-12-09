@@ -1,11 +1,11 @@
-.PHONY: help install deploy reload restart stop start status logs logs-service run debug test test-deps test-qlc clean readme start-bg list kill sync update-qlc check
+.PHONY: help install install-systemd deploy reload restart stop start status logs logs-service run debug test test-deps test-qlc clean readme start-bg list kill sync update-qlc check
 
 # Default target
 help:
 	@echo "volume-control - Makefile commands"
 	@echo ""
-	@echo "Publish (run from LAPTOP):"
-	@echo "  make deploy           Push code, ssh-pull on Pi, restart systemd"
+	@echo "Publish (from any checkout with a deploy.local.mk):"
+	@echo "  make deploy           check, push, pull on the Pi, restart, verify active"
 	@echo ""
 	@echo "Setup (run ON the Pi):"
 	@echo "  make sync             Sync Python dependencies with uv"
@@ -29,14 +29,14 @@ help:
 	@echo "  make logs-service Tail systemd service logs"
 	@echo ""
 	@echo "Development:"
-	@echo "  make run          Run in foreground"
-	@echo "  make debug        Stop service and run in foreground"
+	@echo "  make run          Run in foreground (loads .env)"
+	@echo "  make debug        Stop service and run in foreground (loads .env)"
 	@echo "  make test         Run the test suite (sudo on the Pi also runs the uinput integration test)"
 	@echo "  make test-deps    Install test dependencies (pytest) into the venv"
 	@echo "  make test-qlc     Test QLC+ connection"
 	@echo ""
 	@echo "Other:"
-	@echo "  make check        Syntax validators + the test suite (fails if either fails)"
+	@echo "  make check        Lint gate + the test suite (fails if either fails)"
 	@echo "  make readme       Show README"
 	@echo "  make clean        Remove Python cache files"
 
@@ -58,27 +58,27 @@ update-qlc:
 	@echo "Updating qlcplus library from git..."
 	uv pip install --reinstall --upgrade "qlcplus @ git+ssh://git@github.com/joshlebed/qlc-config.git"
 
-# Keep install as alias for backwards compatibility
 install: sync
 
 # ============================================================================
 # Deployment
 # ============================================================================
 
-# `make deploy` from the laptop = push code + ssh-pull + restart the
-# already-installed systemd service. The standardized verb across all
-# Standard verb shared with the other repos this service is deployed alongside.
+# Publish: check, push, then on the Pi pull, restart the installed service and
+# verify it is active. The target lives in a gitignored deploy.local.mk (see
+# deploy.local.mk.example). First-time unit installation is `install-systemd`.
 #
-# First-time systemd-unit installation lives in `make install-systemd`
-# below (this used to be the `make deploy` target before 2026-05;
-# `deploy-systemd` is kept as a back-compat alias if you have muscle
-# memory).
-# Deployment target lives in a gitignored deploy.local.mk (see deploy.local.mk.example).
+# The Pi installs the qlcplus client from git, separately from this repo. The
+# preflight refuses to pull or restart while the installed client is too old
+# for this code (set_mode without `timeout`); `make update-qlc` there fixes it.
 -include deploy.local.mk
 DEPLOY_HOST ?=
 DEPLOY_DIR ?=
-deploy:
+QLC_PREFLIGHT := $(VENV)/bin/python -c 'import inspect, qlcplus; assert \"timeout\" in inspect.signature(qlcplus.set_mode).parameters'
+deploy: check
 	@test -n "$(DEPLOY_HOST)" || { echo "set DEPLOY_HOST/DEPLOY_DIR in deploy.local.mk (copy deploy.local.mk.example)"; exit 2; }
+	@echo "→ ssh $(DEPLOY_HOST): installed qlcplus client is new enough"
+	ssh $(DEPLOY_HOST) "cd $(DEPLOY_DIR) && $(QLC_PREFLIGHT) 2>/dev/null && echo '✓ qlcplus client ok' || { echo '✗ qlcplus client on the target is too old: run make update-qlc there, then deploy again'; exit 1; }"
 	@echo "→ git push origin main"
 	git push origin main
 	@echo "→ ssh $(DEPLOY_HOST): pull + make restart + verify active (this is the primary AV control in the house: run 'make debug' there first for mapping/startup changes)"
@@ -90,11 +90,6 @@ install-systemd:
 	sudo systemctl daemon-reload
 	sudo systemctl enable $(SERVICE)
 	@echo "Service installed + enabled. Run 'make start' to start it."
-
-# Back-compat alias for the previous semantic of `make deploy` (install
-# the systemd unit). Most agents/humans now want `make deploy` to mean
-# "publish code changes" — see above.
-deploy-systemd: install-systemd
 
 reload:
 	@echo "Reloading systemd configuration..."
@@ -134,20 +129,24 @@ logs-service:
 # Development
 # ============================================================================
 
+# Loads the same .env the systemd unit reads through EnvironmentFile.
 run:
-	uv run python $(SRC)/volume_control.py
+	set -a; [ ! -f .env ] || . ./.env; set +a; uv run python $(SRC)/volume_control.py
 
 debug: stop run
 
-# Run the test suite. The unit tests (device-supervision control flow) need only
-# the stdlib and run anywhere. The evdev/uinput integration test skips unless
-# /dev/uinput is writable (Linux, root), so run `sudo make test` on the Pi to
-# include it; `-rs` prints every skip with its reason so it is never silent.
+# Run the test suite. Everything but the evdev/uinput integration test runs
+# anywhere: fake devices, a fake lirc client and local sockets stand in for the
+# hardware and the QLC+ host. The integration test skips unless /dev/uinput is
+# writable (Linux, root), so run `sudo make test` on the Pi to include it;
+# `-rs` prints every skip with its reason so it is never silent.
 #
 # Uses the project venv when it has pytest (the Pi; see `make test-deps`).
-# Anywhere else it runs pytest in a throwaway uv environment, because the
-# project's own dependencies (evdev, lirc) only install on Linux.
-PYTEST := $(if $(wildcard $(VENV)/bin/pytest),$(PYTHON) -m pytest,uv run --no-project --with "pytest>=8" python -m pytest)
+# Anywhere else it runs pytest in a throwaway uv environment holding every
+# dependency but evdev (Linux-only), with the qlcplus client taken from a
+# sibling ../qlc-config checkout when there is one, else from GitHub.
+QLCPLUS_SRC := $(if $(wildcard ../qlc-config/pyproject.toml),../qlc-config,git+https://github.com/joshlebed/qlc-config.git)
+PYTEST := $(if $(wildcard $(VENV)/bin/pytest),$(PYTHON) -m pytest,uv run --no-project --with "pytest>=8" --with lirc --with requests --with "qlcplus @ $(QLCPLUS_SRC)" python -m pytest)
 test:
 	@$(PYTEST) -v -rs
 
@@ -185,10 +184,10 @@ clean:
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
 	find . -type f -name "*.pyc" -delete 2>/dev/null || true
 
-# Local validators: a syntax pass (the shared ../homelab/scripts/check.sh when
-# this repo is checked out alongside it, otherwise plain py_compile), then the
-# test suite. Either failing fails `check`.
+# Local validators: the shared ../homelab/scripts/check.sh lint gate when this
+# repo is checked out alongside it, otherwise plain py_compile; then the test
+# suite. Either failing fails `check`.
 check:
-	@if [ -x ../homelab/scripts/check.sh ]; then ../homelab/scripts/check.sh "$(PWD)"; \
+	@if [ -x ../homelab/scripts/check.sh ]; then ../homelab/scripts/check.sh "$(CURDIR)"; \
 	else python3 -m py_compile src/*.py && echo "py_compile ok"; fi
 	@$(MAKE) --no-print-directory test

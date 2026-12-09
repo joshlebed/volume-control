@@ -17,7 +17,7 @@ RETRY_TIME_SECONDS = 5
 DEVICE_PATHS = [
     # wireless numpad
     "/dev/input/by-id/usb-MOSART_Semi._2.4G_Keyboard_Mouse-event-kbd",
-    # 2-key macropad
+    # 6-key wired macropad
     "/dev/input/by-id/usb-5131_FQ-K002_RGB-event-kbd",
 ]
 
@@ -51,10 +51,11 @@ async def listen_to_keyboard_events(coordinator: Coordinator, remote: Remote):
     """Run one independent supervisor per keypad, forever.
 
     A disconnect on any single device is handled inside its own supervisor
-    (reopen when it returns); a lircd desync is handled inline (recreate the
-    client, keep reading). Neither reaches this TaskGroup, so the supervisors
-    do not cancel each other. The TaskGroup only unwinds on a genuinely
-    unexpected error, which main()'s loop then restarts.
+    (reopen when it returns); a failing key handler (lircd desync, any lirc
+    error) is handled inline (recreate the client, keep reading). Neither
+    reaches this TaskGroup, so the supervisors do not cancel each other. The
+    TaskGroup only unwinds on a genuinely unexpected error, which main()'s
+    loop then restarts.
     """
     logger.info("starting per-device supervisors for %d device(s)", len(DEVICE_PATHS))
 
@@ -96,7 +97,7 @@ def main():
             for exc in e_group.exceptions:
                 logger.exception(exc)
             remote.client = fresh_lirc_client(remote.client)
-        except Exception as exc:  # pylint: disable=broad-except
+        except Exception as exc:
             logger.info("caught top-level %s; will restart", type(exc).__name__)
             logger.exception(exc)
             remote.client = fresh_lirc_client(remote.client)
