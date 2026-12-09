@@ -46,7 +46,7 @@ make logs-service # Tail systemd journal logs
 ```bash
 make debug       # Stop service and run in foreground
 make run         # Run in foreground (without stopping service)
-make check       # Syntax validators + the test suite
+make check       # Lint gate + the test suite
 make test        # Run the test suite (sudo make test also runs the uinput integration test)
 make test-qlc    # Test QLC+ WebSocket connection
 make update-qlc  # Update qlcplus library from git (use after changes to qlc-config repo)
@@ -67,11 +67,11 @@ make install
 cp .env.example .env && chmod 600 .env   # QLC+ host, Home Assistant URL + token
 ```
 
-### 3. Deploy systemd service
+### 3. Install the systemd service
 
 ```bash
-make deploy      # Copies service file, enables on boot
-make start       # Start the service
+make install-systemd   # Copies service file, enables on boot
+make start             # Start the service
 ```
 
 ### 4. (Optional) Shell aliases
@@ -103,19 +103,19 @@ The service runs as a systemd unit (`volume_control.service`).
 
 ### Deployment workflow
 
-After making changes:
+From a development checkout (target host in a gitignored `deploy.local.mk`,
+see `deploy.local.mk.example`):
 
 ```bash
-# Code changes only:
-make restart
+make deploy      # check, push, pull on the Pi, restart, verify active
+```
 
-# Service file changes:
-make reload
-make restart
+On the Pi itself:
 
-# Full redeploy:
-make deploy
-make restart
+```bash
+make restart                  # after a code change
+make reload && make restart   # after a service file change
+make update-qlc               # after a qlcplus client change in qlc-config
 ```
 
 ### Service configuration
@@ -135,18 +135,20 @@ ESC| X |TAB| =         Function:
 ---┼---┼---┼---
 NUM| / | * |<-         TAB = Spotify dark mode
 ---┼---┼---┼---        =   = TV power toggle
- 7 | 8 | 9 | -         <-  = Disco light WHITE
----┼---┼---┼---        7   = Kitchen speakers OFF
- 4 | 5 | 6 | +         8   = Kitchen speakers ON
----┼---┼---┼---        9   = Active listening (MIDI reactive)
- 1 | 2 | 3 |           -   = Disco light YELLOW
----┴---┼---┤RET        4   = TV mode
-   0   | . |           5   = DJ mode
+ 7 | 8 | 9 | -         *   = Disco light rainbow FADE
+---┼---┼---┼---        <-  = Disco light WHITE
+ 4 | 5 | 6 | +         7   = Kitchen speakers OFF
+---┼---┼---┼---        8   = Kitchen speakers ON
+ 1 | 2 | 3 |           9   = Active listening (MIDI reactive)
+---┴---┼---┤RET        -   = Disco light YELLOW
+   0   | . |           4   = TV mode
+                       5   = DJ mode
                        +   = Disco light RED
                        1   = Volume DOWN (hold)
                        2   = Volume UP (hold)
                        3   = Disco light OFF
                        0   = Toggle stereo/direct
+                       .   = Pause (TV + HA media player)
                        RET = Disco ball motor toggle
 ```
 
@@ -154,12 +156,12 @@ NUM| / | * |<-         TAB = Spotify dark mode
 
 ```
  1 | 2 | 3             1 = Volume UP (hold)
----┼---┼---            2 = Toggle surround mode
- 4 | 5 | 6             3 = Toggle DJ/TV mode
-                       4 = Volume DOWN (hold)
-                       5 = Disco light YELLOW
-                       6 = Toggle kitchen speakers
+---┼---┼---            2 = Toggle stereo/direct
+ 4 | 5 | 6             4 = Volume DOWN (hold)
+                       3, 5, 6 = unassigned
 ```
+
+The bindings live in `src/coordinator.py`.
 
 ## External Dependencies
 
@@ -170,10 +172,15 @@ NUM| / | * |<-         TAB = Spotify dark mode
 - **Functions:** off(0), white(1), red(2), yellow(3)
 - **Test:** `make test-qlc`
 
-### Home Assistant (Disco Ball Motor)
+A light key never waits on QLC+: if that host is down the key press is logged
+and dropped after a 1.5 s attempt in the background, and every other key keeps
+working.
+
+### Home Assistant (Disco Ball Motor, Pause)
 
 - **Host:** `HA_BASE_URL` from `.env` (token in `HA_TOKEN`)
-- **Entity:** `HA_DISCO_ENTITY` from `.env`
+- **Entities:** `HA_DISCO_ENTITY` (disco-ball key) and `HA_PAUSE_ENTITY`
+  (pause key) from `.env`
 
 ### LIRC (IR Blaster)
 
@@ -181,7 +188,8 @@ Remote configurations in `remotes/`:
 
 - `onkyo.lircd.conf` - Onkyo receiver
 - `roku.lircd.conf` - Roku TV
-- `ADJ-REMOTE.lircd.conf` - ADJ disco light (legacy)
+- `ADJ-REMOTE.lircd.conf` - ADJ disco light's own IR remote (not used by the
+  service; the light is driven over DMX by QLC+)
 
 ## Development
 
@@ -218,12 +226,14 @@ sudo cat /dev/input/event*
 volume-control/
 ├── src/
 │   ├── volume_control.py      # Main entry point, event loop
-│   ├── coordinator.py         # Keyboard event handler
+│   ├── device_supervisor.py   # Per-keypad open → read → recover loop
+│   ├── coordinator.py         # Key bindings, hold state
 │   ├── remote.py              # IR/QLC+/HTTP command sender
 │   ├── logger.py              # Logging configuration
-│   ├── requirements.txt       # Python dependencies
 │   └── volume_control.service # Systemd service definition
+├── tests/                     # Run anywhere with `make test`
 ├── remotes/                   # LIRC remote configurations
+├── pyproject.toml             # Python dependencies
 ├── Makefile                   # Common operations
 └── README.md
 ```
