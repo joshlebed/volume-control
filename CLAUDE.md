@@ -31,10 +31,13 @@ target. `make logs` first, then `make test-qlc` / `irsend` / `curl` to isolate.
 - **Foreground debug**: `make debug` (stops the service, runs in fg with logs to
   stdout).
 - **Update qlcplus dep after qlc-config changes**: `make update-qlc`.
-- **Run tests**: `make test` (stdlib-only unit tests, run anywhere). On the Pi,
-  `sudo make test` additionally runs the real-evdev/uinput integration test
-  (needs writable `/dev/uinput`, hence sudo). `make test-deps` installs pytest
-  into the venv first if it's missing.
+- **Before pushing**: `make check` — syntax pass plus `make test`; fails if a
+  test fails.
+- **Run tests**: `make test` (5 stdlib-only unit tests, run anywhere: with no
+  venv it runs pytest in a throwaway `uv` environment). The sixth test, the
+  real-evdev/uinput integration test, is reported as skipped off the Pi; on the
+  Pi `sudo make test` runs it (needs writable `/dev/uinput`, hence sudo).
+  `make test-deps` installs pytest into the venv first if it's missing.
 
 ## key gotchas
 

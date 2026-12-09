@@ -31,12 +31,12 @@ help:
 	@echo "Development:"
 	@echo "  make run          Run in foreground"
 	@echo "  make debug        Stop service and run in foreground"
-	@echo "  make test         Run the test suite (sudo also runs uinput integration test)"
+	@echo "  make test         Run the test suite (sudo on the Pi also runs the uinput integration test)"
 	@echo "  make test-deps    Install test dependencies (pytest) into the venv"
 	@echo "  make test-qlc     Test QLC+ connection"
 	@echo ""
 	@echo "Other:"
-	@echo "  make check        Fast local validators (compose / py / sh syntax)"
+	@echo "  make check        Syntax validators + the test suite (fails if either fails)"
 	@echo "  make readme       Show README"
 	@echo "  make clean        Remove Python cache files"
 
@@ -140,11 +140,16 @@ run:
 debug: stop run
 
 # Run the test suite. The unit tests (device-supervision control flow) need only
-# the stdlib and run anywhere. The evdev/uinput integration test auto-skips
-# unless /dev/uinput is writable, so run `sudo make test` on the Pi to include
-# it. Requires pytest (see `make test-deps`).
+# the stdlib and run anywhere. The evdev/uinput integration test skips unless
+# /dev/uinput is writable (Linux, root), so run `sudo make test` on the Pi to
+# include it; `-rs` prints every skip with its reason so it is never silent.
+#
+# Uses the project venv when it has pytest (the Pi; see `make test-deps`).
+# Anywhere else it runs pytest in a throwaway uv environment, because the
+# project's own dependencies (evdev, lirc) only install on Linux.
+PYTEST := $(if $(wildcard $(VENV)/bin/pytest),$(PYTHON) -m pytest,uv run --no-project --with "pytest>=8" python -m pytest)
 test:
-	@$(PYTHON) -m pytest -v
+	@$(PYTEST) -v -rs
 
 # pytest lives in the `dev` dependency group; install it into the venv.
 test-deps:
@@ -180,8 +185,10 @@ clean:
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
 	find . -type f -name "*.pyc" -delete 2>/dev/null || true
 
-# Fast local validators. Uses the shared ../homelab/scripts/check.sh when this
-# repo is checked out alongside it; otherwise a plain py_compile pass.
+# Local validators: a syntax pass (the shared ../homelab/scripts/check.sh when
+# this repo is checked out alongside it, otherwise plain py_compile), then the
+# test suite. Either failing fails `check`.
 check:
 	@if [ -x ../homelab/scripts/check.sh ]; then ../homelab/scripts/check.sh "$(PWD)"; \
 	else python3 -m py_compile src/*.py && echo "py_compile ok"; fi
+	@$(MAKE) --no-print-directory test
